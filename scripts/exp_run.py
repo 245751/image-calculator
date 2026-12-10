@@ -15,11 +15,12 @@ from torchvision import transforms, tv_tensors
 from torchvision.transforms import InterpolationMode, v2
 from torchvision.models.detection import ssd300_vgg16, SSD300_VGG16_Weights
 from torchvision.models.detection._utils import retrieve_out_channels
-from torchvision.models.detection.ssd import SSDClassificationHead
+from torchvision.models.detection.ssd import SSD, SSDClassificationHead
 from image_calculator.coco_evaluation import evaluate_coco
 from tqdm.auto import tqdm
 
 NUM_CLASSES = 16  # 背景(0) + 数字(10) + 記号(5: +, -, ×, ÷, =)
+DIGIT_SEVEN_LABEL = 8
 RANDOM_SEEDS = (42, 43, 44)
 NUM_EPOCHS = 100
 BATCH_SIZE = 64
@@ -120,7 +121,7 @@ class CustomVOCDataset(torch.utils.data.Dataset):
         self.augmentation = augmentation
         self.label_map = label_map or {
             '0': 1, '1': 2, '2': 3, '3': 4, '4': 5, '5': 6,
-            '6': 7, '7': 8, '8': 9, '9': 10,
+            '6': 7, '7': DIGIT_SEVEN_LABEL, '8': 9, '9': 10,
             '+': 11, '-': 12, '×': 13, '÷': 14, '=': 15
         }
 
@@ -278,6 +279,26 @@ def create_train_loader(seed):
     )
 
 
+class DigitWeightedSSD(SSD):
+    def compute_loss(self, targets, head_outputs, anchors, matched_idxs):
+        losses = super().compute_loss(targets, head_outputs, anchors, matched_idxs)
+        # 数字7に対応する正例アンカーの交差エントロピーをもう1回加える。
+        seven_logits = []
+        num_foreground = 0
+        for logits, target, matches in zip(head_outputs["cls_logits"], targets, matched_idxs):
+            foreground = torch.where(matches >= 0)[0]
+            num_foreground += foreground.numel()
+            labels = target["labels"][matches[foreground]]
+            seven_logits.append(logits[foreground[labels == DIGIT_SEVEN_LABEL]])
+
+        logits = torch.cat(seven_logits)
+        if logits.size(0):
+            labels = logits.new_full((logits.size(0),), DIGIT_SEVEN_LABEL, dtype=torch.long)
+            extra_loss = torch.nn.functional.cross_entropy(logits, labels, reduction="sum")
+            losses["classification"] += extra_loss / num_foreground
+        return losses
+
+
 def create_model():
     """COCO事前学習済みSSDを16クラス用に作り直す。"""
     model = ssd300_vgg16(weights=SSD300_VGG16_Weights.DEFAULT)
@@ -286,7 +307,15 @@ def create_model():
         model.anchor_generator.num_anchors_per_location(),
         NUM_CLASSES,
     )
-    return model.to(device)
+    return DigitWeightedSSD(
+        model.backbone,
+        model.anchor_generator,
+        (300, 300),
+        NUM_CLASSES,
+        head=model.head,
+        image_mean=model.transform.image_mean,
+        image_std=model.transform.image_std,
+    ).to(device)
 
 
 def train_for_seed(seed, model_output_dir, csv_output_dir):
