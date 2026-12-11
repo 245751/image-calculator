@@ -20,8 +20,6 @@ class TrainingConfig:
     min_learning_rate: float
     early_stopping_patience: int
     early_stopping_min_delta: float
-    train_shear_degrees: float
-    train_shear_probability: float
     digit_seven_extra_weight: float
 
     seeds: tuple[int, ...] = (42, 43, 44)
@@ -63,9 +61,6 @@ class TrainingConfig:
                 raise ValueError(f"{key} は0より大きくしてください")
         if config.min_learning_rate > config.learning_rate:
             raise ValueError("min_learning_rate は learning_rate 以下にしてください")
-        if config.train_shear_degrees >= 90:
-            raise ValueError("train_shear_degrees は90未満にしてください")
-        for key in ("warmup_start_factor", "train_shear_probability"):
-            if values[key] > 1:
-                raise ValueError(f"{key} は1以下にしてください")
+        if config.warmup_start_factor > 1:
+            raise ValueError("warmup_start_factor は1以下にしてください")
         return config
