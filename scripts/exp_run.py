@@ -3,6 +3,8 @@ from contextlib import nullcontext
 import math
 import os
 import random
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
@@ -17,23 +19,14 @@ from torchvision.models.detection import ssd300_vgg16, SSD300_VGG16_Weights
 from torchvision.models.detection._utils import retrieve_out_channels
 from torchvision.models.detection.ssd import SSD, SSDClassificationHead
 from image_calculator.coco_evaluation import evaluate_coco
+from image_calculator.training_config import TrainingConfig
 from tqdm.auto import tqdm
 
 NUM_CLASSES = 16  # 背景(0) + 数字(10) + 記号(5: +, -, ×, ÷, =)
 DIGIT_SEVEN_LABEL = 8
-RANDOM_SEEDS = (42, 43, 44)
-NUM_EPOCHS = 100
-BATCH_SIZE = 64
-NUM_WORKERS = 0
-LEARNING_RATE = 1e-3
-WARMUP_EPOCHS = 4
-MIN_LEARNING_RATE = 1e-5
-EARLY_STOPPING_PATIENCE = 5
-EARLY_STOPPING_MIN_DELTA = 1e-4
 MAP_IOU_THRESHOLDS = tuple(i / 100 for i in range(50, 100, 5))
 OUTPUT_BASE_DIR = os.path.join("outputs", "logs")
-TRAIN_SHEAR_DEGREES = 30.0
-TRAIN_SHEAR_PROBABILITY = 0.5
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "training.yaml"
 
 
 def set_random_seed(seed):
@@ -59,11 +52,11 @@ def parse_args():
     )
     parser.add_argument(
         "--seed",
-        required=True,
         type=int,
-        choices=RANDOM_SEEDS,
-        help="学習に使用するseed",
+        help="設定したseedsから1つ選択（省略時はすべて学習）",
     )
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                        help="学習設定YAMLのパス（既定: configs/training.yaml）")
     args = parser.parse_args()
 
     directory_name = args.output_dir_name
@@ -74,13 +67,20 @@ def parse_args():
         or "\\" in directory_name
     ):
         parser.error("--output-dir-nameにはディレクトリ名だけを指定してください")
-    return args
+    try:
+        config_yaml = args.config.read_bytes()
+        config = TrainingConfig.from_yaml(config_yaml)
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(f"{args.config}: {exc}")
+    if args.seed is not None and args.seed not in config.seeds:
+        parser.error(f"--seed は設定の seeds {config.seeds} から選んでください")
+    return args, config, config_yaml
 
 
 class RandomHorizontalShear:
     """画像と正解枠を一緒に左右へ傾ける。degrees=0またはp=0で無効化。"""
 
-    def __init__(self, degrees=TRAIN_SHEAR_DEGREES, p=TRAIN_SHEAR_PROBABILITY):
+    def __init__(self, degrees, p):
         if not 0 <= degrees < 90:
             raise ValueError("degreesは0以上90未満にしてください")
         if not 0 <= p <= 1:
@@ -170,28 +170,6 @@ class CustomVOCDataset(torch.utils.data.Dataset):
 
         return img, target ,image_id
 
-transform = transforms.ToTensor()
-
-train_dataset = CustomVOCDataset(
-    root="data/processed/train",
-    image_set="train",
-    transforms=transform,
-    augmentation=RandomHorizontalShear(),
-)
-# val/ImageSets/Main 内の分割ファイル名は train.txt
-val_dataset = CustomVOCDataset(
-    root="data/processed/val",
-    image_set="train",
-    transforms=transform,
-)
-val_loader = DataLoader(
-    val_dataset,
-    batch_size=BATCH_SIZE,
-    shuffle=False,
-    num_workers=NUM_WORKERS,
-    collate_fn=lambda batch: tuple(zip(*batch)),
-)
-
 if torch.backends.mps.is_available():
     device = torch.device("mps")
 elif torch.cuda.is_available():
@@ -268,21 +246,49 @@ def evaluate_loss(model, data_loader):
 
     return running_loss / max(num_batches, 1)
 
-def create_train_loader(seed):
-    return DataLoader(
+def collate_detection_batch(batch):
+    return tuple(zip(*batch))
+
+
+def create_loaders(seed, config):
+    transform = transforms.ToTensor()
+
+    train_dataset = CustomVOCDataset(
+        root="data/processed/train",
+        image_set="train",
+        transforms=transform,
+        augmentation=RandomHorizontalShear(config.train_shear_degrees, config.train_shear_probability),
+    )
+    # val/ImageSets/Main 内の分割ファイル名は train.txt
+    val_dataset = CustomVOCDataset(
+        root="data/processed/val",
+        image_set="train",
+        transforms=transform,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=config.batch_size,
+        shuffle=False,
+        num_workers=config.num_workers,
+        collate_fn=collate_detection_batch,
+    )
+    train_loader = DataLoader(
         train_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=config.batch_size,
         shuffle=True,
         generator=torch.Generator().manual_seed(seed),
-        num_workers=NUM_WORKERS,
-        collate_fn=lambda batch: tuple(zip(*batch)),
+        num_workers=config.num_workers,
+        collate_fn=collate_detection_batch,
     )
+    return train_loader, val_loader
 
 
 class DigitWeightedSSD(SSD):
     def compute_loss(self, targets, head_outputs, anchors, matched_idxs):
         losses = super().compute_loss(targets, head_outputs, anchors, matched_idxs)
-        # 数字7に対応する正例アンカーの交差エントロピーをもう1回加える。
+        if self.extra_weight == 0:
+            return losses
+        # 数字7の正例アンカーに対する追加の分類損失。
         seven_logits = []
         num_foreground = 0
         for logits, target, matches in zip(head_outputs["cls_logits"], targets, matched_idxs):
@@ -295,11 +301,11 @@ class DigitWeightedSSD(SSD):
         if logits.size(0):
             labels = logits.new_full((logits.size(0),), DIGIT_SEVEN_LABEL, dtype=torch.long)
             extra_loss = torch.nn.functional.cross_entropy(logits, labels, reduction="sum")
-            losses["classification"] += extra_loss / num_foreground
+            losses["classification"] += self.extra_weight * extra_loss / num_foreground
         return losses
 
 
-def create_model():
+def create_model(extra_weight):
     """COCO事前学習済みSSDを16クラス用に作り直す。"""
     model = ssd300_vgg16(weights=SSD300_VGG16_Weights.DEFAULT)
     model.head.classification_head = SSDClassificationHead(
@@ -307,7 +313,7 @@ def create_model():
         model.anchor_generator.num_anchors_per_location(),
         NUM_CLASSES,
     )
-    return DigitWeightedSSD(
+    weighted_model = DigitWeightedSSD(
         model.backbone,
         model.anchor_generator,
         (300, 300),
@@ -316,28 +322,30 @@ def create_model():
         image_mean=model.transform.image_mean,
         image_std=model.transform.image_std,
     ).to(device)
+    weighted_model.extra_weight = extra_weight
+    return weighted_model
 
 
-def train_for_seed(seed, model_output_dir, csv_output_dir):
+def train_for_seed(seed, model_output_dir, csv_output_dir, config):
     """指定seedで学習し、そのseed内で最高mAPのモデルを保存する。"""
     set_random_seed(seed)
-    train_loader = create_train_loader(seed)
-    model = create_model()
+    train_loader, val_loader = create_loaders(seed, config)
+    model = create_model(config.digit_seven_extra_weight)
     optimizer = torch.optim.SGD(
         model.parameters(),
-        lr=LEARNING_RATE,
-        momentum=0.9,
-        weight_decay=5e-4,
+        lr=config.learning_rate,
+        momentum=config.momentum,
+        weight_decay=config.weight_decay,
     )
 
     def learning_rate_multiplier(epoch):
-        if epoch < WARMUP_EPOCHS:
-            warmup_progress = epoch / WARMUP_EPOCHS
-            return 0.1 + 0.9 * warmup_progress
+        if epoch < config.warmup_epochs:
+            warmup_progress = epoch / config.warmup_epochs
+            return config.warmup_start_factor + (1 - config.warmup_start_factor) * warmup_progress
 
-        cosine_epochs = NUM_EPOCHS - WARMUP_EPOCHS
-        cosine_progress = (epoch - WARMUP_EPOCHS) / max(cosine_epochs - 1, 1)
-        minimum_multiplier = MIN_LEARNING_RATE / LEARNING_RATE
+        cosine_epochs = config.num_epochs - config.warmup_epochs
+        cosine_progress = (epoch - config.warmup_epochs) / max(cosine_epochs - 1, 1)
+        minimum_multiplier = config.min_learning_rate / config.learning_rate
         return minimum_multiplier + (1.0 - minimum_multiplier) * 0.5 * (
             1.0 + math.cos(math.pi * cosine_progress)
         )
@@ -360,11 +368,11 @@ def train_for_seed(seed, model_output_dir, csv_output_dir):
 
     print(
         f"\n===== seed {seed} の学習を開始 =====\n"
-        f"device: {device} / train images: {len(train_dataset)} "
-        f"/ val images: {len(val_dataset)} "
+        f"device: {device} / train images: {len(train_loader.dataset)} "
+        f"/ val images: {len(val_loader.dataset)} "
         f"/ AMP: {'enabled' if use_amp else 'disabled'}"
-        f"\ntrain augmentation: horizontal shear +/-{TRAIN_SHEAR_DEGREES:g} deg "
-        f"(p={TRAIN_SHEAR_PROBABILITY:g})"
+        f"\ntrain augmentation: horizontal shear +/-{config.train_shear_degrees:g} deg "
+        f"(p={config.train_shear_probability:g})"
     )
 
     with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
@@ -378,14 +386,14 @@ def train_for_seed(seed, model_output_dir, csv_output_dir):
     early_stopping_best_map = float("-inf")
     epochs_without_map_improvement = 0
 
-    for epoch in range(NUM_EPOCHS):
+    for epoch in range(config.num_epochs):
         model.train()
         running_loss = 0.0
         current_learning_rate = optimizer.param_groups[0]["lr"]
 
         progress = tqdm(
             train_loader,
-            desc=f"Seed {seed} | Epoch {epoch + 1}/{NUM_EPOCHS}",
+            desc=f"Seed {seed} | Epoch {epoch + 1}/{config.num_epochs}",
         )
         for batch_index, (images, targets, image_ids) in enumerate(progress):
             images = [image.to(device) for image in images]
@@ -448,17 +456,17 @@ def train_for_seed(seed, model_output_dir, csv_output_dir):
 
         if (
             mean_average_precision
-            > early_stopping_best_map + EARLY_STOPPING_MIN_DELTA
+            > early_stopping_best_map + config.early_stopping_min_delta
         ):
             early_stopping_best_map = mean_average_precision
             epochs_without_map_improvement = 0
         else:
             epochs_without_map_improvement += 1
 
-        if epochs_without_map_improvement >= EARLY_STOPPING_PATIENCE:
+        if epochs_without_map_improvement >= config.early_stopping_patience:
             print(
-                f"Early stopping: mAPが{EARLY_STOPPING_PATIENCE} epoch連続で"
-                f"{EARLY_STOPPING_MIN_DELTA:g}以上改善しなかったため、"
+                f"Early stopping: mAPが{config.early_stopping_patience} epoch連続で"
+                f"{config.early_stopping_min_delta:g}以上改善しなかったため、"
                 f"epoch {epoch + 1}で学習を終了します。"
             )
             break
@@ -491,7 +499,7 @@ def write_csv_atomically(path, rows):
             os.remove(temporary_path)
 
 
-def write_training_summaries(result, csv_output_dir):
+def write_training_summaries(result, csv_output_dir, seeds):
     """seed別サマリーを書き、全seed完了時には統合版も生成する。"""
     header = ["seed", "best_epoch", "best_map", "model_path", "csv_path"]
     result_row = [
@@ -508,7 +516,7 @@ def write_training_summaries(result, csv_output_dir):
 
     seed_summary_paths = [
         os.path.join(csv_output_dir, f"training_seed_summary_seed{seed}.csv")
-        for seed in RANDOM_SEEDS
+        for seed in seeds
     ]
     if not all(os.path.exists(path) for path in seed_summary_paths):
         return seed_summary_path, None
@@ -528,25 +536,44 @@ def write_training_summaries(result, csv_output_dir):
     return seed_summary_path, combined_summary_path
 
 
+def save_config_snapshot(path: Path, content: bytes):
+    """完成した設定ファイルを公開し、同時実行するseed間で共有する。"""
+    with NamedTemporaryFile(dir=path.parent) as temporary:
+        temporary.write(content)
+        temporary.flush()
+        try:
+            os.link(temporary.name, path)
+        except FileExistsError:
+            if path.read_bytes() != content:
+                raise ValueError(f"{path} に異なる設定が保存されています。"
+                                 "別の --output-dir-name を指定してください。")
+
+
 if __name__ == "__main__":
-    args = parse_args()
+    args, config, config_yaml = parse_args()
     run_output_dir = os.path.join(OUTPUT_BASE_DIR, args.output_dir_name)
+    os.makedirs(run_output_dir, exist_ok=True)
+    try:
+        save_config_snapshot(Path(run_output_dir) / "training.yaml", config_yaml)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     model_output_dir = os.path.join(run_output_dir, "model")
     csv_output_dir = os.path.join(run_output_dir, "csv")
     os.makedirs(model_output_dir, exist_ok=True)
     os.makedirs(csv_output_dir, exist_ok=True)
 
     print(f"学習結果の保存先: {run_output_dir}")
-    result = train_for_seed(args.seed, model_output_dir, csv_output_dir)
-    seed_summary_path, combined_summary_path = write_training_summaries(
-        result, csv_output_dir
-    )
+    for seed in config.seeds if args.seed is None else (args.seed,):
+        result = train_for_seed(seed, model_output_dir, csv_output_dir, config)
+        seed_summary_path, combined_summary_path = write_training_summaries(
+            result, csv_output_dir, config.seeds
+        )
 
-    print(
-        f"\n学習完了: seed={result['seed']}, "
-        f"best_epoch={result['best_epoch']}, "
-        f"best_map={result['best_map']:.4f}"
-    )
-    print(f"seed別学習サマリー: {seed_summary_path}")
-    if combined_summary_path is not None:
-        print(f"全seed学習サマリー: {combined_summary_path}")
+        print(
+            f"\n学習完了: seed={result['seed']}, "
+            f"best_epoch={result['best_epoch']}, "
+            f"best_map={result['best_map']:.4f}"
+        )
+        print(f"seed別学習サマリー: {seed_summary_path}")
+        if combined_summary_path is not None:
+            print(f"全seed学習サマリー: {combined_summary_path}")

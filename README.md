@@ -14,6 +14,20 @@
 - `data/archives/`: データセットのZIP保管場所
 - `outputs/`: 学習ログ、チェックポイント、プレビュー
 
+## SSDの学習設定
+
+`configs/training.yaml` でエポック数、バッチサイズ、SGD、学習率のウォームアップ、早期終了、学習画像のせん断を設定します。`digit_seven_extra_weight` は数字7の正例に加える分類損失の係数です。既定値は `1.0` で、`0` にすると追加分を無効にできます。
+
+YAMLの `seeds: [42, 43, 44]` に学習するシードを指定します。1回だけなら `seeds: [123]` とします。次のコマンドは設定順にすべてのシードで学習します。リストの1つだけを実行するには `--seed 42` のように指定します。
+
+```bash
+uv run python scripts/exp_run.py --output-dir-name baseline
+```
+
+学習開始時に、使用したYAMLをコメントも含めて `outputs/logs/<実験名>/training.yaml` に保存します。設定ファイルの内容を変えて実行する場合は、別の実験名を指定してください。
+
+実験ごとに設定を切り替えるには、`configs/training.yaml` をコピーして編集し、`--config configs/experiment.yaml` で指定します。Slurmでは `sbatch scripts/run_train.sbatch experiment configs/experiment.yaml` のように第2引数で指定できます。配列タスクにはYAMLのシードを順番に振り分けます。
+
 ## 成功・失敗例の可視化
 
 保存済みモデルの予測とVOCの正解を重ね、フォントごとに成功・失敗例を保存します。

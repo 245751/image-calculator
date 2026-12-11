@@ -1,0 +1,15 @@
+seeds: [42, 43, 44]
+num_epochs: 100
+batch_size: 64
+num_workers: 0
+learning_rate: 0.001
+momentum: 0.9
+weight_decay: 0.0005
+warmup_epochs: 4
+warmup_start_factor: 0.1
+min_learning_rate: 0.000010
+early_stopping_patience: 5
+early_stopping_min_delta: 0.0001
+train_shear_degrees: 0.0
+train_shear_probability: 0.0
+digit_seven_extra_weight: 1.0
